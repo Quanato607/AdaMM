@@ -5,12 +5,12 @@ import torch
 import torch.nn as nn
 import medpy.metric.binary as medpy_metrics
 
-def dice(output, target, eps=1e-5):
+def dice(output, target, eps=0.0):
     """计算3D数据的Dice系数，适配[B, D, H, W]维度"""
     sum_dims = tuple(range(1, output.ndim))  # 动态获取非批次维度
     inter = torch.sum(output * target, dim=sum_dims) + eps
     union = torch.sum(output, dim=sum_dims) + torch.sum(target, dim=sum_dims) + eps * 2
-    dice_score = 2 * inter / union
+    dice_score = torch.where(union > 0, 2 * inter / union.masked_fill(union == 0, 1), 1.0)
     return torch.mean(dice_score)
 
 
@@ -100,12 +100,13 @@ def IoU(output, target):
     return jc_ec, jc_co, jc_wt
 
 
-def sensitivity(output, target, smooth=1e-5):
+def sensitivity(output, target, smooth=0.0):
     """计算敏感度（召回率）"""
     if torch.is_tensor(output): output = output.data.cpu().numpy()
     if torch.is_tensor(target): target = target.data.cpu().numpy()
     intersection = (output * target).sum()
-    return (intersection + smooth) / (target.sum() + smooth)
+    positives = target.sum()
+    return (intersection + smooth) / (positives + smooth) if positives else 1.0
 
 
 def cal_sensitivity(output, target):

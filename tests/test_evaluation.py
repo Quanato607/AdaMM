@@ -20,9 +20,29 @@ class TestEvaluation(unittest.TestCase):
         pred[0, 2, 0, 2, 0] = 1
         pred[0, 2, 0, 3, 0] = 1
         # TP = (4, 1, 3), ground truth positives = (8, 3, 5) in WT/ET/TC order.
-        expected = [5 / 9, 2 / 4, 4 / 6]
+        expected = [4 / 8, 1 / 3, 3 / 5]
         np.testing.assert_allclose(measure_sensitivity_score(pred, gt, divide=True), expected)
         np.testing.assert_allclose(measure_scores(pred, gt, divide=True)[6:9], expected)
+
+    def test_eq21_across_evaluators(self):
+        from eval import region_metrics
+        from segmentation_metrics import Dice, IoU, Sensitivity
+        for p, t, expected in [
+            ([], [], [1, 1, 1]),
+            ([0], [], [0, 0, 1]),
+            ([], [0], [0, 0, 0]),
+            ([0], [1], [0, 0, 0]),
+            ([0, 1], [1, 2, 3], [2 / 5, 1 / 4, 1 / 3]),
+        ]:
+            pred = np.zeros((3, 2, 2, 2))
+            gt = np.zeros_like(pred)
+            pred[2].flat[p] = 1
+            gt[2].flat[t] = 1
+            scores = region_metrics(pred, gt)
+            np.testing.assert_allclose([scores[k + ' ET'] for k in
+                                        ('Dice', 'IoU', 'Sensitivity')], expected)
+            np.testing.assert_allclose([f(pred[2], gt[2]) for f in
+                                        (Dice(), IoU(), Sensitivity())], expected)
 
     def test_hd95_channel_order(self):
         gt = torch.zeros(1, 3, 5, 5, 5)

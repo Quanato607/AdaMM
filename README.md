@@ -185,8 +185,10 @@ BatchNorm statistics. It retains the dataset's normalization and center crop
 (`inputshape`), and the existing `> 0.5` lesion-presence gate and segmentation
 threshold. CSV rows report the patient count and per-patient mean/population
 standard deviation of Dice, HD95, Sensitivity and IoU for WT/TC/ET. Overlap
-metrics use smoothing 1.0; sensitivity uses the ground-truth positive count as
-its denominator. HD95 uses `binary.py` with unit voxel spacing: both masks empty
+metrics use Eq. 21 without additive smoothing. For a zero denominator we retain
+the previous score of 1: both masks empty for Dice and IoU, or an empty
+reference for sensitivity (even with false positives). These cases are included
+in the mean. The same policy applies during validation and checkpoint selection. HD95 uses `binary.py` with unit voxel spacing: both masks empty
 gives 0, and exactly one empty gives **373.13**, as described below. This standalone evaluator freezes
 BatchNorm and disables dropout. Historical training-mode scores can differ.
 
@@ -220,8 +222,9 @@ the code computes the 95th percentile of the pooled distances in both directions
 
 ### Evaluation compatibility
 
-The sensitivity reported by this evaluation path is smoothed recall,
-`(TP + 1) / (TP + FN + 1)`. Earlier versions passed the reference and prediction
+For nonempty references, sensitivity is `TP / (TP + FN)`. Commit `73f1b9d`
+used +1 smoothing for Dice, IoU and sensitivity. Results from that version
+can differ, especially for small lesions. Earlier versions passed the reference and prediction
 in reverse order, yielding smoothed precision. Recompute affected scores from
 the predictions and reference masks before comparing results. Also, the
 combined `utils.measure_scores` helper previously reused WT for TC and ET HD95.

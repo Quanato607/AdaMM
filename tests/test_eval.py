@@ -54,15 +54,17 @@ def test_region_metrics_use_wt_tc_et_and_ground_truth_sensitivity_denominator():
 
     scores = eval_entry.region_metrics(prediction, target)
     # WT: prediction {0,2,4}, target {0,1,2,3}; intersection=2.
-    assert scores["Dice WT"] == pytest.approx(5 / 8)
-    assert scores["Sensitivity WT"] == pytest.approx(3 / 5)
+    assert scores["Dice WT"] == pytest.approx(4 / 7)
+    assert scores["Sensitivity WT"] == pytest.approx(2 / 4)
     # TC is NET|ET: prediction {0,4}, target {0,1,3}; intersection=1.
-    assert scores["Dice TC"] == pytest.approx(3 / 6)
-    assert scores["Sensitivity TC"] == pytest.approx(2 / 4)
-    # ET has no overlap, but smoothing remains the repository's smooth=1 value.
-    assert scores["Dice ET"] == pytest.approx(1 / 3)
-    assert scores["Sensitivity ET"] == pytest.approx(1 / 2)
-    assert scores["IoU ET"] == pytest.approx(1 / 3)
+    assert scores["Dice TC"] == pytest.approx(2 / 5)
+    assert scores["Sensitivity TC"] == pytest.approx(1 / 3)
+    assert scores["IoU WT"] == pytest.approx(2 / 5)
+    assert scores["IoU TC"] == pytest.approx(1 / 4)
+    # Disjoint nonempty masks have zero overlap.
+    assert scores["Dice ET"] == 0
+    assert scores["Sensitivity ET"] == 0
+    assert scores["IoU ET"] == 0
     assert scores["HD95 WT"] > 0
 
 
@@ -120,7 +122,7 @@ def test_evaluate_is_case_wise_for_partial_batches_and_keeps_model_frozen():
     assert rows[0]["cases"] == 3  # batch of 2 plus a final batch of 1
     assert rows[0]["mask"] == "1010"
     assert rows[0]["modalities"] == "m0+m2"
-    expected_wt_dice = np.asarray([1.0, 1.0 / 9.0, 9.0 / 13.0])
+    expected_wt_dice = np.asarray([1.0, 0.0, 8.0 / 12.0])
     assert rows[0]["Dice WT mean"] == pytest.approx(expected_wt_dice.mean())
     assert rows[0]["Dice WT std"] == pytest.approx(expected_wt_dice.std())
     assert rows[0]["Dice TC mean"] == pytest.approx(1.0)

@@ -3,8 +3,15 @@ import torch
 from torch import nn
 
 
+def _ratio(numerator, denominator, smooth):
+    """Eq. 21 by default. Explicit smoothing is available for older callers."""
+    if denominator.item() == 0:
+        return denominator.new_ones(()).numpy()
+    return ((numerator + smooth) / (denominator + smooth)).numpy()
+
+
 class Dice(torch.nn.Module):
-    def __init__(self, smooth=1.0):
+    def __init__(self, smooth=0.0):
         super(Dice, self).__init__()
         self.smooth = smooth
 
@@ -15,11 +22,11 @@ class Dice(torch.nn.Module):
         tflat = target.reshape(-1)
         intersection = (iflat * tflat).sum()
 
-        return ((2.0 * intersection + self.smooth) / (iflat.sum() + tflat.sum() + self.smooth)).numpy()
+        return _ratio(2.0 * intersection, iflat.sum() + tflat.sum(), self.smooth)
 
 
 class IoU(nn.Module):
-    def __init__(self, smooth=1.0):
+    def __init__(self, smooth=0.0):
         super(IoU, self).__init__()
         self.smooth = smooth
 
@@ -33,11 +40,11 @@ class IoU(nn.Module):
         intersection = (iflat * tflat).sum()
         union = iflat.sum() + tflat.sum() - intersection
         # Compute IoU
-        return ((intersection + self.smooth) / (union + self.smooth)).numpy()
+        return _ratio(intersection, union, self.smooth)
 
 
 class Sensitivity(nn.Module):
-    def __init__(self, smooth=1.0):
+    def __init__(self, smooth=0.0):
         super(Sensitivity, self).__init__()
         self.smooth = smooth
 
@@ -51,4 +58,4 @@ class Sensitivity(nn.Module):
         tp = (iflat * tflat).sum()
         fn = ((1 - iflat) * tflat).sum()
         # Compute sensitivity (recall)
-        return ((tp + self.smooth) / (tp + fn + self.smooth)).numpy()
+        return _ratio(tp, tp + fn, self.smooth)

@@ -114,11 +114,13 @@ def region_metrics(prediction, target):
     for region, pred_mask, true_mask in zip(REGIONS, pred_regions, true_regions):
         intersection = int(np.count_nonzero(pred_mask & true_mask))
         pred_count, true_count = int(pred_mask.sum()), int(true_mask.sum())
-        # Match the repository's smooth=1.0 overlap metrics and HD95 empty-mask policy.
-        scores[f"Dice {region}"] = (2 * intersection + 1) / (pred_count + true_count + 1)
+        # Eq. 21. Preserve the previous score of 1 only for undefined ratios.
+        total = pred_count + true_count
+        union = total - intersection
+        scores[f"Dice {region}"] = 2 * intersection / total if total else 1.0
         scores[f"HD95 {region}"] = float(hd95(pred_mask, true_mask))
-        scores[f"Sensitivity {region}"] = (intersection + 1) / (true_count + 1)
-        scores[f"IoU {region}"] = (intersection + 1) / (pred_count + true_count - intersection + 1)
+        scores[f"Sensitivity {region}"] = intersection / true_count if true_count else 1.0
+        scores[f"IoU {region}"] = intersection / union if union else 1.0
     return scores
 
 
