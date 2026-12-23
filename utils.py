@@ -4,7 +4,7 @@ import os
 import random
 import torch
 import warnings
-from losses import Dice, Sensitivity, IoU
+from segmentation_metrics import Dice, Sensitivity, IoU
 from binary import hd95
 import logging
 import numpy as np
@@ -104,9 +104,9 @@ def eval_metrics(gt, pred):
     return score_wt, score_et, score_ct
 
 def eval_sensitivity(gt, pred):
-    score_wt = sensitivity(np.where(gt[0]==1, 1, 0), np.where(pred[0]==1, 1, 0))
-    score_ct = sensitivity(np.where(gt[1]==1, 1, 0), np.where(pred[1]==1, 1, 0))
-    score_et = sensitivity(np.where(gt[2]==1, 1, 0), np.where(pred[2]==1, 1, 0))
+    score_wt = sensitivity(prediction=(pred[0] == 1), target=(gt[0] == 1))
+    score_ct = sensitivity(prediction=(pred[1] == 1), target=(gt[1] == 1))
+    score_et = sensitivity(prediction=(pred[2] == 1), target=(gt[2] == 1))
     
     return score_wt, score_et, score_ct
 
@@ -192,9 +192,9 @@ def measure_scores(batch_pred, batch_y, divide=False, connectivity_filter=False)
     dice_wt, dice_et, dice_ct = eval_metrics(gt, pred)
     sens_wt, sens_et, sens_ct = eval_sensitivity(gt, pred)
     iou_wt, iou_et, iou_ct = eval_iou(gt, pred)
-    hd95_wt= hd95(pred[0], gt[0])
-    hd95_tc = hd95(pred[0], gt[0])
-    hd95_et = hd95(pred[0], gt[0])
+    hd95_wt = hd95(pred[0], gt[0])
+    hd95_tc = hd95(pred[1], gt[1])
+    hd95_et = hd95(pred[2], gt[2])
 
     return dice_wt, dice_et, dice_ct, hd95_wt, hd95_tc, hd95_et, sens_wt, sens_et, sens_ct, iou_wt, iou_et, iou_ct
 
