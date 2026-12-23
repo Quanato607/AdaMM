@@ -81,12 +81,11 @@ class AdaMMKD(nn.Module):
             self.convc_[key]    = nn.Conv3d(self.init_channels*20, self.init_channels*8, 1)
             self.convco_[key]    = nn.Conv3d(self.init_channels*16, self.init_channels*8, 1)
 
-            self.cls_conv1 = nn.Conv3d(self.init_channels, self.init_channels, kernel_size=3, padding=1)
-            self.cls_bn1   = nn.BatchNorm3d(self.init_channels)
-            self.cls_conv2 = nn.Conv3d(self.init_channels, 3, kernel_size=1)
-            self.cls_pool  = nn.AdaptiveAvgPool3d(1)
-            self.cls_softmax = nn.Softmax(dim=1)
-
+        self.cls_conv1 = nn.Conv3d(self.init_channels, self.init_channels, kernel_size=3, padding=1)
+        self.cls_bn1   = nn.BatchNorm3d(self.init_channels)
+        self.cls_conv2 = nn.Conv3d(self.init_channels, 3, kernel_size=1)
+        self.cls_pool  = nn.AdaptiveAvgPool3d(1)
+        self.cls_softmax = nn.Softmax(dim=1)
     def make_encoder(self):
         C = self.init_channels
         self.conv1a = nn.Conv3d(self.in_channels, C, 3, padding=1)
@@ -127,7 +126,12 @@ class AdaMMKD(nn.Module):
             raise ValueError("graph_threshold must be a finite cosine threshold in [-1, 1]")
         self.adagem.mdf.graph_threshold = threshold
 
-    def forward(self, x, mask=[1,1,1,1]):
+    def set_isolated_node_policy(self, policy):
+        if policy not in ("zero", "self"):
+            raise ValueError("isolated_node_policy must be zero or self")
+        self.adagem.mdf.isolated_node_policy = policy
+
+    def forward(self, x, mask=(1, 1, 1, 1), *, distill=False):
         # 1. 生成 mask key
         key = ''.join(str(int(b)) for b in mask)
 
@@ -165,7 +169,6 @@ class AdaMMKD(nn.Module):
 
         # 构造 style/content
         style   = self.convc(torch.cat([c2d_p, c3d, c4d], dim=1))
-        global_Gs = torch.cat([c3d, style, c4d], dim=1)
         content = c4d
         c4d     = self.convco(torch.cat([style, content], dim=1))
         c4d     = self.dropout(c4d)
@@ -177,7 +180,8 @@ class AdaMMKD(nn.Module):
             c4d      = self.adagem(c4d_, c4d)
 
         # 解码器阶段
-        u4 = self.up4conva(c4d); u4 = self.up4(u4); u4 = u4 + c3
+        decoder_first = self.up4conva(c4d)
+        u4 = self.up4(decoder_first) + c3
         u4 = self.up4convb(u4)
         if key != '1111':
             u4 = self.dec_adapters[key][0](u4)
@@ -204,7 +208,11 @@ class AdaMMKD(nn.Module):
         logit = self.up1conv(u2)
         uout  = torch.sigmoid(logit)
 
-        return uout, style, content, global_Gs, logit, cls_probs
+        if distill:
+            # Encoder fusion, bottleneck and first decoder projection share a voxel grid.
+            return uout, c4d, content, (style, content, decoder_first), logit, cls_probs
+        # Preserve the six legacy inference outputs and state-dict format.
+        return uout, style, content, torch.cat([c3d, style, content], dim=1), logit, cls_probs
 
 
 class Unet_module(nn.Module):

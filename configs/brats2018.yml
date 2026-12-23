@@ -1,0 +1,21 @@
+dataset: brats2018
+modalities: [flair, t1, t1ce, t2]
+path_to_data: ./Dataset/brats2018
+path_to_log: ./log/brats2018
+inputshape: [160, 192, 168]
+epochs: 1000
+lr: 0.0001
+min_lr: 0.00001
+power: 0.9
+weight_decay: 0.00001
+batch_size_tr: 1
+batch_size_va: 1
+workers: 0
+rotate: true
+validation_interval: 10
+graph_threshold: 0.8
+isolated_node_policy: self
+# Eq. 20 order: MSE, BBDM, LGRM
+loss_weights: [1.0, 1.0, 1.0]
+style_weight: 1.0
+adversarial_weight: 0.0002

@@ -5,10 +5,10 @@
 
 <div align="center">
 
-[![](https://img.shields.io/github/stars/Quanato607/MST-KDNet)](https://github.com/Quanato607/AdaMM)
-[![](https://img.shields.io/github/forks/Quanato607/MST-KDNet)](https://github.com/Quanato607/AdaMM)
+[![](https://img.shields.io/github/stars/Quanato607/AdaMM)](https://github.com/Quanato607/AdaMM)
+[![](https://img.shields.io/github/forks/Quanato607/AdaMM)](https://github.com/Quanato607/AdaMM)
 [![](https://img.shields.io/badge/project-page-red.svg)](https://github.com/Quanato607/AdaMM)
-[![](https://img.shields.io/badge/arXiv-2403.01427-green.svg)](https://arxiv.org/abs/2030.12345)
+[![](https://img.shields.io/badge/arXiv-2509.15017-green.svg)](https://arxiv.org/abs/2509.15017)
 </div>
 
 
@@ -52,11 +52,60 @@ pip install -r requirements.txt
 
 ## ⬢ Training
 
-To train our model in the paper, run this command:
+This is a **revised implementation**. The changes to graph layout, residual
+fusion, losses, training and preprocessing can change predictions. These
+updates do not validate or regenerate the published scores. To reproduce an
+earlier run, use its original commit, preprocessing, split and weights.
 
-```train
-python train_adamm_divide.py
+Use separate `train/`, `val/` and `test/` directories. Validation selects
+the student by mean Dice over all 15 masks and WT, TC and ET. Training never
+reads test images. The two CLI commands share mask ordering, region metrics,
+presence gating and evaluation mode. Use a fresh output directory for each
+training run. To resume an interrupted run, repeat its command with `--resume`.
+
+```bash
+python train_adamm_divide.py --config configs/brats.yml \
+  --data-root /path/to/BraTS2024 --output-dir runs/brats24
 ```
+
+Inputs must be aligned 1 mm isotropic NIfTI images. The BraTS 2024 and 2018
+configurations use 160 × 192 × 168 crops. Smaller axes are padded centrally
+with zeros to preserve spacing. Training applies random cropping, flips and
+shape-preserving rotations, followed by per-channel min-max normalization.
+Validation and testing use deterministic center crops. A constant channel
+becomes zero. Use the original crop size when loading a checkpoint trained
+on a different grid.
+
+* BraTS 2024 GLI uses tissue IDs 1, 2 and 3. Resection cavity 4 is excluded.
+* `configs/brats2018.yml` expects Brats-prefixed subject directories with
+  `<subject>_{flair,t1,t1ce,t2,seg}.nii.gz` and tissue IDs 1, 2 and 4.
+  FeTS uses these same suffixes and tissue IDs with FeTS-prefixed folders.
+* Other datasets require an independently checked channel and label mapping.
+
+### Training objective
+
+The three training weights follow Eq. 20 in the order prediction MSE,
+BBDM, LGRM. Use `--loss-weights 1 1 1`, `0.5 1 1`, `1 0.5 1` or
+`1 1 0.5` in separate runs. These are training settings. Changing them
+at inference cannot reproduce an ablation.
+
+GSME takes the fused encoder feature, bottleneck content and first decoder
+projection on a shared grid. These are the implementation choices for the
+three feature names in Eq. 1. For each case we form the three cross-layer
+Gram products, dividing each by its spatial voxel count. We sum squared
+teacher/student differences, divide by four and average over cases.
+The style coefficient is applied once. The discriminator sees the teacher
+decoder input and the corresponding student feature after GARM for missing
+modalities. Its optimizer persists across batches. LGRM adds the two
+per-case weighted soft Dice losses (one minus soft Dice with a stabilized denominator) and
+the presence BCE losses. The auxiliary head uses a 3×3×3 convolution,
+batch normalization, ReLU, a 1×1×1 convolution, global pooling and sigmoid.
+The fourth background channel is excluded from the three-tissue objective.
+
+The defaults `style_weight=1`, `adversarial_weight=0.0002` and the choices
+above specify this revision. Checkpoints store the training configuration
+and split fingerprints. They are not evidence of the historical run settings.
+Use `python -m pytest -q tests` for the CPU regression tests.
 
 <p align="center">
   <img src="./imgs/fig2.png" alt="Figure 3" width="100%">
@@ -84,7 +133,7 @@ is omitted, the script uses `path_to_data` from the config.
 
 The checkpoint is required: use a trusted checkpoint produced by training
 (the `model_missing` weights), or an exported student state dictionary. The
-script uses the published AdaMM architecture and loads weights strictly; it
+script uses the revised AdaMM architecture and loads weights strictly; it
 does not fall back to random weights when a checkpoint is missing or incompatible.
 
 By default, all 15 nonempty modality combinations are evaluated. `--masks 1111`
@@ -102,17 +151,26 @@ For missing modalities, the graph module uses the directed mask
 The joint pass uses the symmetrized block adjacency from Section 3.2.4.
 Positive edge weights multiply the unnormalized attention weights, so a
 half-weight edge contributes half as much as a unit edge at equal logits.
-Isolated nodes send no aggregated output for their row. The voxel residual
-path remains available. Full-modality inference bypasses this module.
+The raw threshold mask is preserved. The training configurations default
+to `isolated_node_policy: self`, an explicit fallback for rows without
+neighbors. Only the isolated node's own feature is used in that case.
+This keeps a gradient path but cannot create cross-node evidence. Choose
+`--isolated-node-policy zero` to use strict zero messages for isolated rows.
+Full-modality inference bypasses this module. The graph projection now
+transposes the node and channel axes, preserving anchor identity. The residual
+sum and reprojected features are transformed separately before fusion.
 
 Set `graph_threshold` in YAML or pass `--graph-threshold` to the evaluator.
-The default is 0.8. To compare one checkpoint across thresholds, use a
+The default is 0.8. Evaluation prefers an explicit CLI setting, then the
+checkpoint setting, then the configuration file. The optional graph CSV
+counts edges and isolated rows **before** any fallback. An empty raw graph
+at all thresholds cannot demonstrate a threshold effect. Use a
 different output file for each run.
 
 ```bash
 for tau in 0.3 0.5 0.7 0.8 0.9; do
   python eval.py --checkpoint /path/to/model_best.pth --data-root /path/to/BraTS2024 \
-    --graph-threshold "$tau" --output "eval_tau_$tau.csv"
+    --graph-threshold "$tau" --graph-stats "graph_$tau.csv" --output "eval_tau_$tau.csv"
 done
 ```
 
@@ -130,14 +188,13 @@ standard deviation of Dice, HD95, Sensitivity and IoU for WT/TC/ET. Overlap
 metrics use smoothing 1.0; sensitivity uses the ground-truth positive count as
 its denominator. HD95 uses `binary.py` with unit voxel spacing: both masks empty
 gives 0, and exactly one empty gives **373.13**, as described below. This standalone evaluator freezes
-BatchNorm and disables dropout, unlike the legacy inline `test_val`; scores
-should not be assumed identical to that training-mode evaluation.
+BatchNorm and disables dropout. Historical training-mode scores can differ.
 
 <br><br>
 ![](./imgs/fig4.png)
 <br><br>
 
-> **Lesion-Presence-Guided Reliability Module** — For each slice, voxel-level probability maps from the student (left) and teacher (right) are aligned with the ground-truth label map (centre) using voxel-wise mean-squared error. At the same time, the three lesion classes (**NET**, **ET**, **ED**) are collapsed into existence scores, which are then matched to the binary presence vector of the label via an entropy loss.
+> **Lesion-Presence-Guided Reliability Module** — The voxel-level MSE compares teacher and student predictions. BCE compares the three predicted tissue-presence probabilities with the corresponding ground-truth presence labels.
 
 ## ⬢ Special Handling of HD95 in Brain Tumor Segmentation
 

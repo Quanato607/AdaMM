@@ -1,17 +1,21 @@
-lr:              1e-4 # Initial learning rate
-weight_decay:    1e-5
-power:           0.9
-epochs:          300 # Number of epochs to train the model   
-number_classes:  4 # Number of classes in the target dataset
-batch_size_tr:   1 # Batch size for train
-batch_size_va:   1 # Batch size for validationn 
-modalities:      ['t2f', 't1n', 't1c', 't2w'] # fets: ['flair', 't1', 't1ce', 't2'] brats: ['t2f', 't1n', 't1c', 't2w']
-path_to_data:    '/data/birth/cyf/shared_data/BraTS_FT' # path to dataset
-path_to_log:     '/data/birth/cyf/output/zsh_output/AdaMM-KD/log' # path to save results
-progress_p:      0.1 # value between 0-1 shows the number of time we need to report training progress in each epoch
-validation_p:    0.1 # validation percentage
-test_p:          0.2 # Test percentage (20%)
-inputshape:      [160, 192, 128]
-weight_mispath:  0.6
-weight_content:  0.2
-dataset:         'brats'
+dataset: brats
+modalities: [t2f, t1n, t1c, t2w]
+path_to_data: ./Dataset/ft
+path_to_log: ./log/ft
+inputshape: [160, 192, 128]
+epochs: 300
+lr: 0.0001
+min_lr: 0.00001
+power: 0.9
+weight_decay: 0.00001
+batch_size_tr: 1
+batch_size_va: 1
+workers: 0
+rotate: true
+validation_interval: 10
+graph_threshold: 0.8
+isolated_node_policy: self
+# Eq. 20 order: MSE, BBDM, LGRM
+loss_weights: [1.0, 1.0, 1.0]
+style_weight: 1.0
+adversarial_weight: 0.0002

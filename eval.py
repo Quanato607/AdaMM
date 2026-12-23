@@ -36,6 +36,9 @@ def parse_args(argv=None):
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--masks", nargs="+", type=modality_mask, default=list(MASKS),
                         help="modality bit masks in config channel order; default: all 15")
+    parser.add_argument("--graph-stats", type=Path,
+                        help="optional per-mask graph statistics CSV before isolated-node handling")
+    parser.add_argument("--isolated-node-policy", choices=("zero", "self"))
     parser.add_argument("--graph-threshold", type=float, default=None,
                         help="cosine threshold for graph attention (default: config or 0.8)")
     parser.add_argument("--seed", type=int, default=42)
@@ -52,8 +55,8 @@ def load_config(path, data_root=None):
         config = yaml.safe_load(handle)
     if not isinstance(config, dict):
         raise ValueError("config must be a YAML mapping")
-    if config.get("dataset") not in ("brats", "fets"):
-        raise ValueError("dataset must be brats or fets")
+    if config.get("dataset") not in ("brats", "brats2018", "fets"):
+        raise ValueError("dataset must be brats, brats2018 or fets")
     modalities = config.get("modalities")
     expected = ["t2f", "t1n", "t1c", "t2w"] if config["dataset"] == "brats" else ["flair", "t1", "t1ce", "t2"]
     if modalities != expected:
@@ -71,20 +74,8 @@ def load_config(path, data_root=None):
 
 
 def make_eval_loader(config, batch_size=1, num_workers=0, pin_memory=False):
-    from torch.utils.data import DataLoader
-    from data import Brats2018_divide
-
-    test_dir = Path(config["path_to_data"]).expanduser() / "test"
-    prefix = "BraTS" if config["dataset"] == "brats" else "FeTS"
-    patients = sorted(str(path) for path in test_dir.glob(prefix + "*") if path.is_dir())
-    if not patients:
-        raise ValueError(f"no {prefix} patient directories found in {test_dir}")
-    dataset = Brats2018_divide(
-        patients, crop_size=tuple(config["inputshape"]), modes=config["modalities"],
-        train=False, dataset=config["dataset"],
-    )
-    return DataLoader(dataset, batch_size=batch_size, shuffle=False,
-                      num_workers=num_workers, pin_memory=pin_memory)
+    from data import make_loader
+    return make_loader(config, 'test', batch_size, num_workers, pin_memory)
 
 
 def load_student(checkpoint_path, input_shape, device):
@@ -105,6 +96,8 @@ def load_student(checkpoint_path, input_shape, device):
         state = {key[len("module."):]: value for key, value in state.items()}
     model = AdaMMKD(tuple(input_shape), in_channels=4, out_channels=4, init_channels=16, p=0.2)
     model.load_state_dict(state, strict=True)
+    model.run_config = checkpoint.get("run_config", {})
+    model.seen_subjects = checkpoint.get("seen_subjects", [])
     return model.to(device).eval()
 
 
@@ -143,6 +136,8 @@ def evaluate(model, loader, masks, device, modalities):
                 images = images.to(device, non_blocking=True)
                 mask_tensor = images.new_tensor(mask).view(1, 4, 1, 1, 1)
                 segmentation, _, _, _, _, presence = model(images * mask_tensor, mask)
+                if not torch.isfinite(segmentation).all() or not torch.isfinite(presence).all():
+                    raise ValueError("Non-finite model output")
                 gate = (presence > 0.5).view(-1, 3, 1, 1, 1)
                 predictions = (segmentation[:, :3] * gate).cpu().numpy()
                 targets = targets.cpu().numpy()
@@ -166,6 +161,33 @@ def evaluate(model, loader, masks, device, modalities):
     return rows
 
 
+def evaluate_with_graph_stats(model, loader, masks, device, modalities):
+    """Record graph sparsity independently of the prediction CSV."""
+    block = model.adagem.mdf
+    rows, stats = [], []
+    for code in masks:
+        counts = []
+
+        def collect(module, inputs, adj):
+            counts.extend(adj.detach().bool().cpu().numpy())
+
+        handle = block.raw_adjacency.register_forward_hook(collect)
+        try:
+            row, = evaluate(model, loader, [code], device, modalities)
+        finally:
+            handle.remove()
+        if len(counts) != (0 if code == "1111" else row["cases"]):
+            raise RuntimeError("Unexpected number of graph calls")
+        rows.append(row)
+        stats.append(dict(mask=code, threshold=block.graph_threshold,
+                          policy=block.isolated_node_policy, graphs=len(counts),
+                          edges=sum(int(a.sum()) for a in counts),
+                          possible_edges=sum(a.size for a in counts),
+                          empty_graphs=sum(not a.any() for a in counts),
+                          isolated_rows=sum(int((~a.any(axis=1)).sum()) for a in counts)))
+    return rows, stats
+
+
 def write_results(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as handle:
@@ -178,6 +200,11 @@ def main(argv=None):
     args = parse_args(argv)
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
+    paths = [args.output, args.checkpoint, args.config]
+    if args.graph_stats:
+        paths.append(args.graph_stats)
+    if len({p.resolve() for p in paths}) != len(paths):
+        raise ValueError("Checkpoint, configuration and output files must be distinct")
     config = load_config(args.config, args.data_root)
 
     import random
@@ -195,11 +222,29 @@ def main(argv=None):
         raise ValueError("CUDA is unavailable; use --device cpu")
     loader = make_eval_loader(config, args.batch_size, args.num_workers, device.type == "cuda")
     model = load_student(args.checkpoint, config["inputshape"], device)
-    threshold = config.get("graph_threshold", 0.8) if args.graph_threshold is None else args.graph_threshold
+    from data import fingerprints
+    if set(model.seen_subjects) & set(fingerprints(loader.dataset.patients_dir)):
+        raise ValueError("Test set overlaps the checkpoint training or validation split")
+    saved = model.run_config
+    if not saved:
+        print("Legacy weights: verify split, crop and graph settings. Predictions can differ from older code.")
+    for key in ("inputshape", "dataset", "modalities"):
+        if key in saved and saved[key] != config[key]:
+            raise ValueError(f"Checkpoint and evaluation configuration disagree on {key}")
+    threshold = args.graph_threshold
+    if threshold is None:
+        threshold = saved.get("graph_threshold", config.get("graph_threshold", 0.8))
+    policy = args.isolated_node_policy or saved.get("isolated_node_policy",
+                                                  config.get("isolated_node_policy", "zero"))
     model.set_graph_threshold(threshold)
-    print(f"Graph threshold: {threshold}")
+    model.set_isolated_node_policy(policy)
+    print(f"Graph threshold: {threshold} | isolated nodes: {policy}")
     print(f"Checkpoint: {args.checkpoint.resolve()} | Device: {device} | Dataset: {config['dataset']}")
-    rows = evaluate(model, loader, args.masks, device, config["modalities"])
+    if args.graph_stats:
+        rows, stats = evaluate_with_graph_stats(model, loader, args.masks, device, config["modalities"])
+        write_results(args.graph_stats, stats)
+    else:
+        rows = evaluate(model, loader, args.masks, device, config["modalities"])
     write_results(args.output, rows)
     print(f"Results saved to {args.output.resolve()}")
 

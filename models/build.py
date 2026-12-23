@@ -51,7 +51,7 @@ def build_AdaMMKD_old(inp_shape = (160, 192, 128), inp_dim1=4, inp_dim2 = 1):
                       p=0.2)
     return model_full, model_missing
 
-def build_AdaMMKD(inp_shape = (160, 192, 128), inp_dim1=4, inp_dim2 = 1):
+def build_AdaMMKD(inp_shape=(160, 192, 168), inp_dim1=4, inp_dim2=4):
     model_full    = AdaMMKD(inp_shape,
                       in_channels=inp_dim1,
                       out_channels=4,

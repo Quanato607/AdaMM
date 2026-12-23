@@ -16,19 +16,17 @@ from utils import *
 import nibabel as nib
 import numpy as np
 from tqdm import tqdm
-a=["flair",'t1','t1ce','t2']
-masks_test = [[False, False, False, True], [False, True, False, False], [False, False, True, False], [True, False, False, False],
-         [False, True, False, True], [False, True, True, False], [True, False, True, False], [False, False, True, True], [True, False, False, True], [True, True, False, False],
-         [True, True, True, False], [True, False, True, True], [True, True, False, True], [False, True, True, True],
-         [True, True, True, True]]
+from eval import MASKS
 
-mask_name = ['t2', 't1', 't1c', 'flair',
-            't1t2', 't1cet1', 'flairt1ce', 't1cet2', 'flairt2', 'flairt1',
-            'flairt1cet1', 'flairt1cet2', 'flairt1t2', 't1cet1cet2',
-            'flairt1cet1t2']
+masks_test = [[bit == "1" for bit in code] for code in MASKS]
+mask_name = ["+".join(label for label, on in zip(("flair", "t1", "t1ce", "t2"), mask) if on)
+             for mask in masks_test]
 
 ## Main section
-config = yaml.load(open('./config.yml'), Loader=yaml.FullLoader)
+# Legacy baseline helpers. AdaMM training and evaluation use the two CLI entry points.
+from pathlib import Path
+with (Path(__file__).parent / "configs/brats.yml").open() as handle:
+    config = yaml.safe_load(handle)
 
 def train_val(model_full, model_missing, d_style, loaders, optimizer, scheduler, losses, log_dir, epoch_init=1, best_dice=0.0, pretrain_full_path=None):
     n_epochs = int(config['epochs'])
@@ -39,7 +37,7 @@ def train_val(model_full, model_missing, d_style, loaders, optimizer, scheduler,
         for param in model_full.parameters():
             param.requires_grad = False
         
-        test_val()
+        test_val(model_full, model_missing, loaders, 14)
 
     for epoch in range(epoch_init, n_epochs):
         weight_consistency = get_current_consistency_weight(epoch)
@@ -58,6 +56,8 @@ def train_val(model_full, model_missing, d_style, loaders, optimizer, scheduler,
         for phase in ['train', 'eval']:
             if phase == 'eval' and epoch%10!=0 :
                 continue
+            model_full.train(phase == 'train')
+            model_missing.train(phase == 'train')
             loader = loaders[phase]
             total = len(loader)
             for batch_id, (batch_x, batch_y) in tqdm(enumerate(loader), total=total, desc="Training Batches"):
@@ -199,6 +199,8 @@ def test_val(model_full, model_missing, loaders, rb):
         for phase in ['eval']:
             if phase == 'eval' and epoch % 10 != 0:
                 continue
+            model_full.train(phase == 'train')
+            model_missing.train(phase == 'train')
             loader = loaders[phase]
             total = len(loader)
             for batch_id, (batch_x, batch_y) in tqdm(enumerate(loader), total=len(loader), desc="test Batches"):

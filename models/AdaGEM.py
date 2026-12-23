@@ -149,7 +149,7 @@ class GraphNet3D(nn.Module):
         nodes = nodes.view(B, -1).contiguous()
         nodes = F.normalize(nodes, p=2, dim=1)
         # 恢复形状 [B, C, node_num]
-        return nodes.view(B, C, self.node_num).contiguous(), soft_assign
+        return nodes.view(B, self.node_num, C).transpose(1, 2).contiguous(), soft_assign
 
 
 class GraphConvNet(nn.Module):
@@ -332,6 +332,8 @@ class ModifiedMutualModule(nn.Module):
         self.dim = dim
         
         self.graph_threshold = 0.8
+        self.raw_adjacency = nn.Identity()  # Optional observation point before isolated-row fallback
+        self.isolated_node_policy = "zero"
         self.gat = GATLayer(dim, dim, num_heads=num_heads, dropout=dropout)
         self.conv = nn.Sequential(nn.Conv2d(dim, dim, kernel_size=1, padding=0), nn.BatchNorm2d(dim), nn.ReLU())
         self.conv0 = nn.Sequential(BasicConv3d(self.dim, self.dim, BatchNorm, kernel_size=1, padding=0))
@@ -361,31 +363,34 @@ class ModifiedMutualModule(nn.Module):
         joint = torch.cat((upper, lower), dim=1)
         return (joint + joint.transpose(1, 2)) * 0.5
 
+    def attention_edges(self, adjacency):
+        """Optional fallback after graph construction, never add cross-graph edges."""
+        if self.isolated_node_policy == "zero":
+            return adjacency
+        if self.isolated_node_policy != "self":
+            raise ValueError("isolated_node_policy must be zero or self")
+        isolated = ~adjacency.bool().any(dim=-1)
+        return adjacency + torch.diag_embed(isolated.to(adjacency.dtype))
+
     def forward(self, region_graph, contour_graph, region_assign, contour_assign,
                 region_x, contour_x):
         # region = general (g), contour = combination-specific (c).
         similarity = self.compute_similarity(region_graph, contour_graph)
-        adj = self.generate_adjacency(similarity, self.graph_threshold)
-        general = self.gat(region_graph, adj)
-        combination = self.gat(contour_graph, adj)
+        adj = self.raw_adjacency(self.generate_adjacency(similarity, self.graph_threshold))
+        first = self.attention_edges(adj)
+        general = self.gat(region_graph, first)
+        combination = self.gat(contour_graph, first)
         joint = torch.cat((general, combination), dim=-1)
-        refined = self.gat(joint, self.generate_unified_adjacency(adj))
+        refined = self.gat(joint, self.attention_edges(self.generate_unified_adjacency(adj)))
         # Reproject G'''_c, the second half of [G_g, G_c].
         combination_part = refined.chunk(2, dim=-1)[1]
         weights = torch.softmax(torch.cat((contour_assign, region_assign), dim=1), dim=1)
         contour_weight, region_weight = weights.chunk(2, dim=1)
         fused_assign = contour_weight * contour_assign + region_weight * region_assign
         # 特征回投    
-        n_region_x = combination_part.bmm(fused_assign)
-        n_region_x = self.conv0(n_region_x.view(region_x.size()))
-        
-        region_x = region_x + n_region_x  # raw-feature with residual
-        region_x = region_x + contour_x
-        region_x = self.conv1(region_x)
-
-        region = self.pred(region_x)
-        
-        return region
+        projected = combination_part.bmm(fused_assign).reshape_as(region_x)
+        # Eq. 14: refine the residual and reprojected feature separately.
+        return self.pred(self.conv1(projected) + self.conv0(region_x + contour_x))
 
 
 def count_parameters(model: nn.Module):

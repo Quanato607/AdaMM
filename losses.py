@@ -5,17 +5,7 @@ import torch
 from segmentation_metrics import Dice, Sensitivity, IoU
 from torch.nn import functional as F
 import numpy as np
-import numpy as np
-from matplotlib import cm
-import matplotlib.pyplot as plt
-import numpy as np
-import cv2
-from PIL import Image 
-import cv2
 import torch.nn as nn
-from models.evd import ExtremeValueDistillation
-from models.slkd import DistillKL_logit_stand, DistillKL
-from scipy.ndimage import label, center_of_mass
 from skimage.measure import label
 from skimage.morphology import remove_small_objects
 from typing import Sequence, List
@@ -34,15 +24,13 @@ def get_current_consistency_weight(epoch, consistency = 10, consistency_rampup =
     return consistency * sigmoid_rampup(epoch, consistency_rampup)
   
 def bce_loss(y_pred, y_label):
-    y_truth_tensor = torch.FloatTensor(y_pred.size())
-    y_truth_tensor.fill_(y_label)
-    y_truth_tensor = y_truth_tensor.to(y_pred.get_device())
+    y_truth_tensor = torch.full_like(y_pred, float(y_label))
     return nn.BCEWithLogitsLoss()(y_pred, y_truth_tensor)
 
-import numpy as np
 from scipy.ndimage import distance_transform_edt as edt
 
 def compute_sdf(gt):        # gt: [B,1,D,H,W] 0/1
+    device = gt.device
     gt = gt.cpu().numpy()
     sdf = np.zeros_like(gt, dtype=np.float32)
     for b in range(gt.shape[0]):
@@ -51,7 +39,7 @@ def compute_sdf(gt):        # gt: [B,1,D,H,W] 0/1
             neg = ~pos
             sdf[b, 0]  = -edt(pos)          # 前景负
             sdf[b, 0] +=  edt(neg)          # 背景正
-    return torch.from_numpy(sdf).to(gt.device)
+    return torch.from_numpy(sdf).to(device)
 
 class BoundaryLoss(nn.Module):
     """p(x)*|φ(x)| 形的 3-D Boundary Loss"""
@@ -200,31 +188,52 @@ def get_style_loss(sf, sm):
     sloss = torch.sum(torch.square(g_f-g_m)) / (4.0 * (channels ** 2) * (size ** 2))
     return sloss*0.0001
 
-def mix_matrix(f1: torch.Tensor, f2: torch.Tensor) -> torch.Tensor:
-    """
-    跨层混合：Gram(f1, f2)  = f1(B,C,N) · f2(B,N,C) / N
-    """
-    B, C, H, W = f1.shape
-    N   = H * W
-    f1  = f1.flatten(2)               # (B,C,N)
-    f2  = f2.flatten(2)               # (B,C,N)
-    G   = torch.bmm(f1, f2.transpose(1, 2)) / N   # (B,C,C)
-    return G
+def mix_matrix(f1, f2):
+    """Voxel-normalized cross-layer Gram product, one matrix per case."""
+    if f1.ndim != 5 or f2.ndim != 5 or f1.shape[0] != f2.shape[0] or f1.shape[2:] != f2.shape[2:]:
+        raise ValueError("Expected B,C,D,H,W features with matching batches and voxel grids")
+    left, right = f1.flatten(2), f2.flatten(2)
+    return torch.bmm(left, right.transpose(1, 2)) / left.size(-1)
+
+
+def gs_matrices(features):
+    if not isinstance(features, (list, tuple)) or len(features) != 3:
+        raise ValueError("Pass three feature tensors, not a concatenated batch tensor")
+    enc, bottleneck, dec = features
+    return (mix_matrix(enc, dec), mix_matrix(enc, bottleneck), mix_matrix(dec, bottleneck))
+
 
 def get_GS_loss(Gs_f, Gs_m):
-    Ms_f = []
-    Ms_m = []
-    for i in range(len(Gs_f)):
-        Ms_f.append(mix_matrix(Gs_f[i], Gs_f[i-1]))
-        Ms_m.append(mix_matrix(Gs_m[i], Gs_m[i-1]))
-    channels = Gs_f[0].size(1)
-    size     = Gs_f[0].size(2)*Gs_f[0].size(3)
+    # Eq. 2: the two factors 1/N are included in the Gram products.
+    # Apply the style coefficient once, in BBDM.
+    terms = []
+    for teacher, student in zip(gs_matrices(Gs_f), gs_matrices(Gs_m)):
+        if teacher.shape != student.shape:
+            raise ValueError("Teacher and student Gram shapes differ")
+        terms.append((teacher - student).square().sum(dim=(1, 2)))
+    return torch.stack(terms).sum(dim=0).mean() / 4
 
-    sloss = 0.0
-    for M_f, M_m in zip(Ms_f, Ms_m):
-        sloss = sloss + torch.sum(torch.square(M_f-M_m)) / (4.0 * (channels ** 2) * (size ** 2))
-    
-    return sloss*10e1
+
+def lesion_loss(seg, presence, target, cls):
+    """Weighted Dice loss per case and tissue plus classification BCE."""
+    cls = cls.to(presence)
+    weights = 1 + (presence - cls).abs()
+    dice = torch.stack([dice_loss(seg[:, i], target[:, i], reduction="none")
+                        for i in range(3)], dim=1)
+    return (weights * dice).sum(dim=1).mean() + F.binary_cross_entropy(presence, cls)
+
+
+def joint_loss(full, missing, target, cls, adversarial, weights=(1., 1., 1.),
+               style_weight=1., adversarial_weight=0.0002):
+    """Ordered weights for Eq. 20: prediction MSE, BBDM, LGRM."""
+    mse = F.mse_loss(full[0][:, :3], missing[0][:, :3])
+    gsme = get_GS_loss(full[3], missing[3])
+    bbdm = style_weight * gsme + adversarial_weight * adversarial
+    lgrm = sum(lesion_loss(out[0], out[5], target, cls) for out in (full, missing))
+    w_mse, w_bbdm, w_lgrm = weights
+    total = w_mse * mse + w_bbdm * bbdm + w_lgrm * lgrm
+    return dict(total=total, mse=mse, bbdm=bbdm, lgrm=lgrm, gsme=gsme, adv=adversarial)
+
 
 def coral_loss(t: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """
@@ -466,10 +475,11 @@ def unet_Co_loss_smunet(config, batch_pred_full, content_full, batch_y, batch_pr
     return loss_dict
 
 def get_losses(config):
+    """Legacy loss registry. AdaMM training calls joint_loss directly."""
     losses = {}
     losses['co_loss'] = unet_Co_loss
+    losses['joint_loss'] = joint_loss
     losses['unetr_loss'] = Unetr_Loss()
-    losses['slkd_loss'] = DistillKL_logit_stand()
     losses['gsm_loss'] = get_GS_loss
     losses['coral_loss'] = get_distill_loss_coral
     losses['re_l2_loss'] = nn.MSELoss()  # L2损失
@@ -479,7 +489,6 @@ def get_losses_woLPGM(config):
     losses = {}
     losses['co_loss'] = unet_Co_loss_wo_LPGM
     losses['unetr_loss'] = Unetr_Loss()
-    losses['slkd_loss'] = DistillKL_logit_stand()
     losses['gsm_loss'] = get_GS_loss
     losses['coral_loss'] = get_distill_loss_coral
     losses['re_l2_loss'] = nn.MSELoss()  # L2损失
@@ -489,16 +498,7 @@ def get_losses_divide(config):
     losses = {}
     losses['co_loss'] = unet_Co_loss_divide
     losses['unetr_loss'] = Unetr_Loss()
-    losses['slkd_loss'] = DistillKL_logit_stand()
-    losses['gsm_loss'] = ExtremeValueDistillation(
-                                    use_max=True,
-                                    use_mean=True,
-                                    alpha=10e7,
-                                    with_proj=True,
-                                    temperature=2.0,
-                                    mask_ratio=0.25,         # 25% 随机遮挡
-                                    mask_mode="spatial"      # 也可以 "channel"
-                                )
+    losses['gsm_loss'] = get_GS_loss
     losses['co_smunet_loss'] = unet_Co_loss_smunet
     return losses
 

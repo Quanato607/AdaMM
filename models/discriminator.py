@@ -38,5 +38,15 @@ def get_style_discriminator(num_classes, ndf=64):
         nn.Conv3d(ndf * 4, 1, kernel_size=(2,3,2), stride=1, padding=0)
     )
 
+def discriminator_input(features):
+    # The three stride-2 blocks and (2, 3, 2) head need at least 16 x 24 x 16.
+    # Only miniature test crops need this interpolation.
+    shape = features.shape[-3:]
+    size = tuple(max(n, limit) for n, limit in zip(shape, (16, 24, 16)))
+    if size == shape:
+        return features
+    return nn.functional.interpolate(features, size=size, mode="trilinear", align_corners=False)
+
+
 def get_reconst_discriminator():
     return Discriminator3D()
