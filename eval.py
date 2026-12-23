@@ -36,6 +36,8 @@ def parse_args(argv=None):
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--masks", nargs="+", type=modality_mask, default=list(MASKS),
                         help="modality bit masks in config channel order; default: all 15")
+    parser.add_argument("--graph-threshold", type=float, default=None,
+                        help="cosine threshold for graph attention (default: config or 0.8)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     if args.batch_size < 1 or args.num_workers < 0:
@@ -193,6 +195,9 @@ def main(argv=None):
         raise ValueError("CUDA is unavailable; use --device cpu")
     loader = make_eval_loader(config, args.batch_size, args.num_workers, device.type == "cuda")
     model = load_student(args.checkpoint, config["inputshape"], device)
+    threshold = config.get("graph_threshold", 0.8) if args.graph_threshold is None else args.graph_threshold
+    model.set_graph_threshold(threshold)
+    print(f"Graph threshold: {threshold}")
     print(f"Checkpoint: {args.checkpoint.resolve()} | Device: {device} | Dataset: {config['dataset']}")
     rows = evaluate(model, loader, args.masks, device, config["modalities"])
     write_results(args.output, rows)

@@ -95,6 +95,33 @@ Use `--device cpu` or `--device cuda:0` to select a device (default: CUDA when
 available, otherwise CPU). `--batch-size` defaults to 1 and `--num-workers` to 0.
 Run `python eval.py --help` for all options.
 
+### Graph attention and threshold sweeps
+
+For missing modalities, the graph module uses the directed mask
+`A = (cosine(G_g, G_c) > tau)` for the two initial attention calls.
+The joint pass uses the symmetrized block adjacency from Section 3.2.4.
+Positive edge weights multiply the unnormalized attention weights, so a
+half-weight edge contributes half as much as a unit edge at equal logits.
+Isolated nodes send no aggregated output for their row. The voxel residual
+path remains available. Full-modality inference bypasses this module.
+
+Set `graph_threshold` in YAML or pass `--graph-threshold` to the evaluator.
+The default is 0.8. To compare one checkpoint across thresholds, use a
+different output file for each run.
+
+```bash
+for tau in 0.3 0.5 0.7 0.8 0.9; do
+  python eval.py --checkpoint /path/to/model_best.pth --data-root /path/to/BraTS2024 \
+    --graph-threshold "$tau" --output "eval_tau_$tau.csv"
+done
+```
+
+Earlier public versions passed adjacency to the attention layer but did not
+apply it. Existing state dictionaries keep their parameter names and shapes,
+but predictions can change. Equal masks will give equal outputs for fixed
+inputs and weights in deterministic evaluation. The synthetic regression
+tests check this implementation and do not reproduce the published ablation.
+
 Evaluation uses `model.eval()` and inference mode, without updating weights or
 BatchNorm statistics. It retains the dataset's normalization and center crop
 (`inputshape`), and the existing `> 0.5` lesion-presence gate and segmentation

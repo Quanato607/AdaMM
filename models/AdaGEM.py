@@ -302,34 +302,36 @@ class GATLayer(nn.Module):
         self.output_proj = nn.Linear(out_dim, out_dim)  # 合并多头注意力
 
     def forward(self, x, adj):
-        # 假设输入 x 的形状为 [batch, nodes, in_dim]，adj 的形状为 [batch, nodes, nodes]
-        x = x.permute(0, 2, 1)  # 转置后形状为 [batch, nodes, in_dim]
-        batch_size, num_nodes, in_dim = x.shape
-        attn_heads = []
-        for attn_layer in self.attn_layers:
-            x_flat = x.reshape(-1, self.in_dim)
-            q = k = attn_layer(x_flat)  # 形状：[batch, nodes, out_dim // num_heads]
-            q = q.view(batch_size, num_nodes, -1)  # 恢复形状 [batch, nodes, out_dim // num_heads]
-            k = k.view(batch_size, num_nodes, -1)
-            scores = torch.bmm(q, k.transpose(1, 2))  # 点积注意力：[batch, nodes, nodes]
-            scores = scores / torch.sqrt(torch.tensor(scores.size(-1), dtype=torch.float32))
-            scores = F.softmax(scores, dim=-1)
-            attn_heads.append(torch.bmm(scores, q))  # 形状：[batch, nodes, out_dim // num_heads]
+        """Aggregate B x C x K features using nonnegative B x K x K edge weights."""
+        batch, _, nodes = x.shape
+        if adj.shape != (batch, nodes, nodes):
+            raise ValueError("Expected adjacency of shape (batch, nodes, nodes)")
+        x = x.transpose(1, 2)
+        connected = adj > 0
+        active = connected.any(dim=-1, keepdim=True)
+        # A' and the unified graph can contain half-weight edges. Adding
+        # log(weight) gives attention proportional to weight * exp(score).
+        log_weight = adj.masked_fill(~connected, 1).log()
+        heads = []
+        for layer in self.attn_layers:
+            q = layer(x)
+            scores = torch.bmm(q, q.transpose(1, 2)) / math.sqrt(nodes)
+            scores = (scores + log_weight.to(scores.dtype)).masked_fill(~connected, -torch.inf)
+            # Avoid softmax(-inf, ..., -inf). Isolated rows receive no message,
+            # including no output projection bias. The voxel residual remains.
+            scores = scores.masked_fill(~active, 0)
+            weights = scores.softmax(dim=-1).masked_fill(~connected, 0)
+            heads.append(torch.bmm(weights, q))
+        output = self.output_proj(torch.cat(heads, dim=-1))
+        return output.masked_fill(~active, 0).transpose(1, 2)
 
 
-        # 拼接多头输出并投影
-        x = torch.cat(attn_heads, dim=-1)  # 形状：[batch, nodes, out_dim]
- 
-        x = self.output_proj(x)
-        # 转置回 [batch, out_dim, nodes]
-        return x.permute(0, 2, 1)
-    
-    
 class ModifiedMutualModule(nn.Module):
     def __init__(self, dim, BatchNorm=nn.BatchNorm3d,num_heads=4, dropout=0.1, out_dim=3):
         super(ModifiedMutualModule, self).__init__()
         self.dim = dim
         
+        self.graph_threshold = 0.8
         self.gat = GATLayer(dim, dim, num_heads=num_heads, dropout=dropout)
         self.conv = nn.Sequential(nn.Conv2d(dim, dim, kernel_size=1, padding=0), nn.BatchNorm2d(dim), nn.ReLU())
         self.conv0 = nn.Sequential(BasicConv3d(self.dim, self.dim, BatchNorm, kernel_size=1, padding=0))
@@ -337,68 +339,44 @@ class ModifiedMutualModule(nn.Module):
         self.pred = nn.Conv3d(self.dim, out_dim, kernel_size=1)
         self.gcn = CascadeGCNet(dim, loop=3)
 
-    def compute_similarity(self, contour_graph, region_graph):
-        # 余弦相似性计算
-        contour_graph = contour_graph.permute(0, 2, 1)  # 转换为 [batch, nodes, in_dim]
-        region_graph = region_graph.permute(0, 2, 1)
-        contour_norm = F.normalize(contour_graph, dim=-1)
-        region_norm = F.normalize(region_graph, dim=-1)
-        similarity = torch.bmm(contour_norm, region_norm.transpose(1, 2))
-        return similarity
+    @staticmethod
+    def compute_similarity(general, combination):
+        # S[p, q] = cosine(G'_g[p], G'_c[q]). Columns are graph nodes.
+        g = F.normalize(general, dim=1)
+        c = F.normalize(combination, dim=1)
+        return torch.bmm(g.transpose(1, 2), c)
 
- 
-    def generate_adjacency(self, similarity, threshold=0.8):
-        # 基于相似性添加跨图边
-        adj = (similarity > threshold).float()
-        adj = (adj + adj.transpose(1, 2)) / 2  # 确保对称性
-        
-        return adj   
-    def generate_unified_adjacency(self, adj, cross_similarity, threshold=0.8):
-        # adj: [B, N, N], 原始图的邻接矩阵
-        # cross_similarity: [B, N, N], 跨图节点相似性矩阵
+    @staticmethod
+    def generate_adjacency(similarity, threshold=0.8):
+        # Use directed A, not A', for both first-stage attention calls.
+        return (similarity > threshold).float()
 
-        # 创建 zero 矩阵存放 unified_adj
-        B, N, _ = adj.shape
-        unified_adj = torch.zeros(B, 2 * N, 2 * N, device=adj.device)
+    @staticmethod
+    def generate_unified_adjacency(adj):
+        transposed = adj.transpose(1, 2)
+        symmetric = (adj + transposed) * 0.5
+        # A'' = [[A, A'], [A', A^T]], then symmetrize the entire block.
+        upper = torch.cat((adj, symmetric), dim=2)
+        lower = torch.cat((symmetric, transposed), dim=2)
+        joint = torch.cat((upper, lower), dim=1)
+        return (joint + joint.transpose(1, 2)) * 0.5
 
-        # 填充邻接矩阵
-        unified_adj[:, :N, :N] = adj  # contour_graph 的自关系
-        unified_adj[:, N:, N:] = adj  # region_graph 的自关系
-
-        # 计算跨图关系
-        cross_adj = (cross_similarity > threshold).float()
-
-        # 填充跨图的关系
-        unified_adj[:, :N, N:] = cross_adj
-        unified_adj[:, N:, :N] = cross_adj.transpose(1, 2)
-
-        # 确保对称性
-        unified_adj = (unified_adj + unified_adj.transpose(1, 2)) / 2
-        return unified_adj
-        
-    
-    def forward(self, region_graph, contour_graph, region_assign, contour_assign,region_x, contour_x):
-
-        # 计算相似性矩阵
-        similarity = self.compute_similarity(contour_graph, region_graph)
-        adj = self.generate_adjacency(similarity)
-
-        # 使用GAT计算聚合特征
-        contour_graph = self.gat(contour_graph, adj)  # GAT邻接矩阵，用动态构造方式生成
-        region_graph = self.gat(region_graph, adj)
-        
-        # 更新图
-        unified_graph = torch.cat([contour_graph, region_graph], dim=-1)
-        unified_adj = self.generate_unified_adjacency(adj, similarity)
-        unified_graph = self.gat(unified_graph, unified_adj)
- 
-        region_part = unified_graph[:, :, 8:]
+    def forward(self, region_graph, contour_graph, region_assign, contour_assign,
+                region_x, contour_x):
+        # region = general (g), contour = combination-specific (c).
+        similarity = self.compute_similarity(region_graph, contour_graph)
+        adj = self.generate_adjacency(similarity, self.graph_threshold)
+        general = self.gat(region_graph, adj)
+        combination = self.gat(contour_graph, adj)
+        joint = torch.cat((general, combination), dim=-1)
+        refined = self.gat(joint, self.generate_unified_adjacency(adj))
+        # Reproject G'''_c, the second half of [G_g, G_c].
+        combination_part = refined.chunk(2, dim=-1)[1]
         weights = torch.softmax(torch.cat((contour_assign, region_assign), dim=1), dim=1)
-        contour_weight = weights[:, :8, :]  # 对应 contour 的权重
-        region_weight = weights[:, 8:, :]  # 对应 region 的权重
+        contour_weight, region_weight = weights.chunk(2, dim=1)
         fused_assign = contour_weight * contour_assign + region_weight * region_assign
         # 特征回投    
-        n_region_x = region_part.bmm(fused_assign)
+        n_region_x = combination_part.bmm(fused_assign)
         n_region_x = self.conv0(n_region_x.view(region_x.size()))
         
         region_x = region_x + n_region_x  # raw-feature with residual

@@ -32,6 +32,8 @@ config = yaml.load(open(os.path.join('./configs', (dataset + '.yml'))), Loader=y
 init_env('5')
 loaders = make_data_loaders_divide(config)
 model_full, model_missing = build_AdaMMKD(inp_dim1 = 4, inp_dim2 = 4)
+for network in (model_full, model_missing):
+    network.set_graph_threshold(config.get("graph_threshold", 0.8))
 model_full    = model_full.cuda()
 model_missing = model_missing.cuda()
 d_style       = get_style_discriminator(num_classes = 128).cuda()

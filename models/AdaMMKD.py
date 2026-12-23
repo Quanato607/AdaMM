@@ -120,6 +120,13 @@ class AdaMMKD(nn.Module):
         self.up1conv  = nn.Conv3d(C, self.out_channels, 1)
         self.adagem = AdaptiveGraphEnhanceModule(BatchNorm=nn.BatchNorm3d, dim=self.init_channels * 8, out_dim=self.init_channels * 8, num_clusters=8, dropout=0.1)
 
+    def set_graph_threshold(self, threshold):
+        """Set the cosine threshold without changing state-dict keys."""
+        threshold = float(threshold)
+        if not -1.0 <= threshold <= 1.0:
+            raise ValueError("graph_threshold must be a finite cosine threshold in [-1, 1]")
+        self.adagem.mdf.graph_threshold = threshold
+
     def forward(self, x, mask=[1,1,1,1]):
         # 1. 生成 mask key
         key = ''.join(str(int(b)) for b in mask)
